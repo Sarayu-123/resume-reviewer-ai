@@ -1,0 +1,10 @@
+portfolio/
+venv/
+.venv/
+**/node_modules/
+**/.next/
+**/__pycache__/
+**/*.pyc
+.git/
+.vercel/
+**/*.tsbuildinfo

@@ -8,7 +8,7 @@ import os
 import re
 
 import requests
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -43,8 +43,9 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "phi3"
+DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "phi3")
+AI_GATEWAY_CHAT_URL = "https://ai-gateway.vercel.sh/v1/chat/completions"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
@@ -412,8 +413,198 @@ def calculate_education_match(education, role: str) -> int:
 # --------------------------------------------------
 
 
+def _validate_suggestions(suggestions: list, resume_text: str) -> list[dict]:
+    """Filter malformed suggestions and reject unsupported numeric claims."""
+    if not isinstance(suggestions, list):
+        raise ValueError("Invalid suggestions format from LLM")
+
+    # Numbers in generated suggestions can be invented achievements. Reject a
+    # suggestion if it contains a numeric token not found in the resume text.
+    resume_numbers = set(re.findall(r"\b\d+(?:[.,]\d+)?%?\b", resume_text))
+    validated = []
+    seen = set()
+
+    for item in suggestions:
+        if not isinstance(item, dict):
+            continue
+
+        title = item.get("title")
+        description = item.get("description")
+        if not isinstance(title, str) or not isinstance(description, str):
+            continue
+
+        title = title.strip()
+        description = description.strip()
+        if not title or not description:
+            continue
+
+        combined = f"{title} {description}"
+        generated_numbers = set(re.findall(r"\b\d+(?:[.,]\d+)?%?\b", combined))
+        if generated_numbers - resume_numbers:
+            logger.warning("Rejected suggestion containing unsupported numeric claims")
+            continue
+
+        dedupe_key = re.sub(r"\W+", " ", f"{title} {description}".lower()).strip()
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        validated.append({"title": title, "description": description})
+
+    return validated
+
+
+def _request_llm_suggestions(prompt: str) -> list | None:
+    """Request JSON suggestions from a configured OpenAI-compatible or Ollama endpoint."""
+    api_url = os.getenv("LLM_API_URL", "").strip()
+    api_key = (
+        os.getenv("LLM_API_KEY")
+        or os.getenv("AI_GATEWAY_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or ""
+    ).strip()
+    model = (os.getenv("LLM_MODEL") or os.getenv("AI_GATEWAY_MODEL") or "").strip()
+
+    if not api_url and os.getenv("AI_GATEWAY_API_KEY"):
+        api_url = AI_GATEWAY_CHAT_URL
+
+    if api_url and api_key and model:
+        response = requests.post(
+            api_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+            },
+            timeout=(5, 60),
+        )
+        response.raise_for_status()
+        raw_content = response.json()["choices"][0]["message"]["content"].strip()
+        if raw_content.startswith("```"):
+            raw_content = re.sub(r"^```(?:json)?\s*", "", raw_content)
+            raw_content = re.sub(r"\s*```$", "", raw_content).strip()
+        result = json.loads(raw_content)
+        return result.get("suggestions", []) if isinstance(result, dict) else None
+
+    ollama_url = os.getenv("OLLAMA_URL")
+    if ollama_url is None:
+        ollama_url = "" if os.getenv("VERCEL") else DEFAULT_OLLAMA_URL
+    ollama_url = ollama_url.strip()
+    if not ollama_url:
+        return None
+
+    response = requests.post(
+        ollama_url,
+        json={
+            "model": OLLAMA_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+        },
+        timeout=(3, 120),
+    )
+    response.raise_for_status()
+    result = json.loads(response.json().get("response", ""))
+    return result.get("suggestions", []) if isinstance(result, dict) else None
+
+
+def generate_rule_based_suggestions(role: str, normalized_skills: list[dict], resume_text: str) -> list[dict]:
+    """Build conservative, evidence-based suggestions when no LLM is reachable."""
+    missing = [item["skill"] for item in normalized_skills if not item["found"]]
+    found = [item["skill"] for item in normalized_skills if item["found"]]
+    _, ats_breakdown = calculate_ats_score(resume_text)
+
+    suggestions: list[dict] = []
+
+    if missing:
+        highlighted_missing = ", ".join(missing[:4])
+        suggestions.append({
+            "title": f"Address undetected {role} skills",
+            "description": (
+                f"Core {role} skills not detected in your resume text: {highlighted_missing}. "
+                "If you have experience with any of them, list them explicitly in your skills or project bullets; "
+                "otherwise consider building a small project to demonstrate them."
+            ),
+        })
+
+    if found:
+        highlighted_found = ", ".join(found[:3])
+        suggestions.append({
+            "title": "Reinforce detected technical strengths",
+            "description": (
+                f"Your resume already shows {highlighted_found}. Make sure your experience or project bullets "
+                "clearly describe how you applied these technologies and the tangible outcomes of your work."
+            ),
+        })
+
+    if not ats_breakdown["email_detected"]["passed"] or not ats_breakdown["phone_detected"]["passed"]:
+        missing_contact = []
+        if not ats_breakdown["email_detected"]["passed"]:
+            missing_contact.append("email address")
+        if not ats_breakdown["phone_detected"]["passed"]:
+            missing_contact.append("phone number")
+        suggestions.append({
+            "title": "Verify contact details",
+            "description": (
+                f"A standard {' and '.join(missing_contact)} was not detected in the extracted text. "
+                "Place plain-text contact information at the top of the document outside images or graphics."
+            ),
+        })
+
+    if not ats_breakdown["skills_section"]["passed"]:
+        suggestions.append({
+            "title": "Add a clear Skills section",
+            "description": (
+                "No dedicated Skills heading was detected. Group your languages, frameworks, and tools "
+                "under a standard 'Technical Skills' heading for faster recruiter and ATS scanning."
+            ),
+        })
+
+    if not ats_breakdown["summary_or_objective"]["passed"]:
+        suggestions.append({
+            "title": "Include a concise Summary section",
+            "description": (
+                f"No Summary or Objective section was detected. Adding a brief opening summary aligned to {role} "
+                "helps reviewers immediately see your focus and strongest competencies."
+            ),
+        })
+
+    if not ats_breakdown["projects_or_experience_section"]["passed"]:
+        suggestions.append({
+            "title": "Highlight Projects or Experience clearly",
+            "description": (
+                "Standard Experience or Projects headings were not detected. Use clear section headers such as "
+                "'Experience' or 'Projects' with action-oriented bullet points."
+            ),
+        })
+
+    if not ats_breakdown["education_section"]["passed"]:
+        suggestions.append({
+            "title": "Ensure Education heading is readable",
+            "description": (
+                "An Education section heading was not detected. Include your degree, institution, and timeline "
+                "under a standard 'Education' heading."
+            ),
+        })
+
+    if not ats_breakdown["readable_length"]["passed"] or not ats_breakdown["structured_lines"]["passed"]:
+        suggestions.append({
+            "title": "Review document structure and formatting",
+            "description": (
+                "Extracted text length or line structure appears unusual, which can happen with multi-column "
+                "layouts, text boxes, or image-based PDFs. Prefer a clean single-column layout."
+            ),
+        })
+
+    return _validate_suggestions(suggestions, resume_text)
+
+
 def generate_resume_suggestions(role, skills, resume_text):
-    """Generate concise suggestions and reject obvious unsupported metrics."""
+    """Generate concise suggestions via LLM when available, or conservative rule-based fallback."""
     if role not in ROLE_SKILLS:
         raise ValueError(f"Unsupported role for suggestions: {role}")
 
@@ -465,57 +656,20 @@ Rules:
 - Return an empty list when no defensible recommendation is useful.
 """
 
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-        },
-        timeout=120,
-    )
-    response.raise_for_status()
+    try:
+        llm_suggestions = _request_llm_suggestions(prompt)
+        if llm_suggestions is not None:
+            return _validate_suggestions(llm_suggestions, resume_text)
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+    ) as error:
+        logger.warning("LLM suggestions unavailable, using rule-based fallback: %s", error)
 
-    result = json.loads(response.json().get("response", ""))
-    suggestions = result.get("suggestions", []) if isinstance(result, dict) else []
-    if not isinstance(suggestions, list):
-        raise ValueError("Invalid suggestions format from Ollama")
-
-    # Numbers in generated suggestions can be invented achievements. Reject a
-    # suggestion if it contains a numeric token not found in the resume text.
-    resume_numbers = set(re.findall(r"\b\d+(?:[.,]\d+)?%?\b", resume_text))
-    validated = []
-    seen = set()
-
-    for item in suggestions:
-        if not isinstance(item, dict):
-            continue
-
-        title = item.get("title")
-        description = item.get("description")
-        if not isinstance(title, str) or not isinstance(description, str):
-            continue
-
-        title = title.strip()
-        description = description.strip()
-        if not title or not description:
-            continue
-
-        combined = f"{title} {description}"
-        generated_numbers = set(re.findall(r"\b\d+(?:[.,]\d+)?%?\b", combined))
-        if generated_numbers - resume_numbers:
-            logger.warning("Rejected suggestion containing unsupported numeric claims")
-            continue
-
-        dedupe_key = re.sub(r"\W+", " ", f"{title} {description}".lower()).strip()
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-
-        validated.append({"title": title, "description": description})
-
-    return validated
+    return generate_rule_based_suggestions(role, normalized_skills, resume_text)
 
 
 # --------------------------------------------------
@@ -565,18 +719,21 @@ def calculate_ats_score(resume_text: str) -> tuple[int, dict]:
 
 
 # --------------------------------------------------
-# HEALTH CHECK
+# ROUTER SETUP (supports root and /api prefix)
 # --------------------------------------------------
 
-@app.get("/")
+router = APIRouter()
+
+
+@router.get("/")
 def home():
     """Confirm that the backend is running."""
     return {"message": "Hybrid AI backend running"}
 
 
-@app.get("/health")
+@router.get("/health")
 def health():
-    """Lightweight health endpoint for local frontend/backend diagnostics."""
+    """Lightweight health endpoint for local and deployed diagnostics."""
     return {"status": "ok", "service": "resume-reviewer-api"}
 
 
@@ -584,7 +741,7 @@ def health():
 # RESUME ANALYSIS
 # --------------------------------------------------
 
-@app.post("/analyze")
+@router.post("/analyze")
 async def analyze_resume(
     file: UploadFile = File(...),
     role: str = Form(...),
@@ -702,9 +859,9 @@ async def analyze_resume(
 # AI SUGGESTIONS ENDPOINT
 # --------------------------------------------------
 
-@app.post("/ai-suggestions")
+@router.post("/ai-suggestions")
 async def ai_suggestions(data: dict):
-    """Generate suggestions from resume evidence using Ollama."""
+    """Generate suggestions from resume evidence using LLM or rule-based fallback."""
     role = data.get("role", "")
     skills = data.get("skillMatches", [])
     resume_text = data.get("resumeText", "")
@@ -752,7 +909,7 @@ async def ai_suggestions(data: dict):
 # JOB DESCRIPTION (JD) RELEVANCE ENDPOINT (ISOLATED)
 # --------------------------------------------------
 
-@app.post("/analyze-jd")
+@router.post("/analyze-jd")
 async def analyze_jd(data: dict):
     """Analyze resume relevance against a specific Job Description."""
     resume_text = data.get("resumeText") or data.get("resume_text") or ""
@@ -782,3 +939,7 @@ async def analyze_jd(data: dict):
             status_code=500,
             detail="Failed to analyze Job Description relevance",
         ) from error
+
+
+app.include_router(router)
+app.include_router(router, prefix="/api")

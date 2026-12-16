@@ -1,4 +1,3 @@
-
 import { NextResponse } from "next/server"
 
 export async function POST(request: Request) {
@@ -21,27 +20,33 @@ export async function POST(request: Request) {
     const backendUrl =
       process.env.BACKEND_API_URL || "http://127.0.0.1:8000"
 
-    const response = await fetch(
-      `${backendUrl}/ai-suggestions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-        cache: "no-store",
-        signal: AbortSignal.timeout(150000),
-      }
-    )
+    const response = await fetch(`${backendUrl}/ai-suggestions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      signal: AbortSignal.timeout(150000),
+    })
 
-    const result = await response.json()
+    const text = await response.text()
+    let result: Record<string, unknown> = {}
+    try {
+      result = text ? JSON.parse(text) : {}
+    } catch {
+      return NextResponse.json(
+        { error: `Backend returned an invalid response (HTTP ${response.status})` },
+        { status: 502 }
+      )
+    }
 
     if (!response.ok) {
       return NextResponse.json(
         {
           error:
-            result.detail ||
-            result.error ||
+            (typeof result.detail === "string" && result.detail) ||
+            (typeof result.error === "string" && result.error) ||
             "AI suggestion generation failed",
         },
         { status: response.status }

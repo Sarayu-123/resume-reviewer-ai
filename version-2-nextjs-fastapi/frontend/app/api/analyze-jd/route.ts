@@ -23,16 +23,26 @@ export async function POST(request: Request) {
       },
       body: JSON.stringify(body),
       cache: "no-store",
+      signal: AbortSignal.timeout(60000),
     })
 
-    const result = await response.json()
+    const text = await response.text()
+    let result: Record<string, unknown> = {}
+    try {
+      result = text ? JSON.parse(text) : {}
+    } catch {
+      return NextResponse.json(
+        { error: `Backend returned an invalid response (HTTP ${response.status})` },
+        { status: 502 }
+      )
+    }
 
     if (!response.ok) {
       return NextResponse.json(
         {
           error:
-            result.detail ||
-            result.error ||
+            (typeof result.detail === "string" && result.detail) ||
+            (typeof result.error === "string" && result.error) ||
             "Job Description analysis failed",
         },
         { status: response.status }
@@ -51,4 +61,3 @@ export async function POST(request: Request) {
     )
   }
 }
-

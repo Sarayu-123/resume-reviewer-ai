@@ -138,7 +138,7 @@ Ensure Ollama is running and the configured model is available at `http://localh
 
 ### 3. Set up the backend
 
-Create a virtual environment:
+Create a virtual environment inside `version-2-nextjs-fastapi`:
 
 ```bash
 python -m venv .venv
@@ -153,6 +153,7 @@ Activate it on Windows:
 Install dependencies and start the API:
 
 ```bash
+cd backend
 pip install -r requirements.txt
 uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
@@ -161,7 +162,7 @@ API documentation: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 
 ### 4. Set up the frontend
 
-Open a second terminal in `version-2-nextjs-fastapi`:
+Open a second terminal in `version-2-nextjs-fastapi/frontend`:
 
 ```bash
 npm install
@@ -170,9 +171,9 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
-**Why npm?** `npm install` installs the frontend dependencies defined in `package.json`; `npm run dev` executes the configured Next.js development script. Backend dependencies are installed separately with Python's `pip`.
+**Why npm?** `npm install` installs the frontend dependencies defined in `frontend/package.json`; `npm run dev` executes the configured Next.js development script. Backend dependencies are installed separately from `backend/requirements.txt`.
 
-Keep the backend and Ollama running while using the application. The commands assume the dependency files and entry points are located as described.
+When deploying on Vercel, `vercel.json` configures **Vercel Services** (in Beta on all plans) to route `/api/*` to the FastAPI service (`backend/`) and all other routes to the Next.js service (`frontend/`). When no local Ollama instance or cloud LLM environment variable is configured, the backend uses conservative rule-based extraction and evidence-based suggestions as a fallback.
 
 ## 🔍 How It Works
 
@@ -213,14 +214,16 @@ resume-reviewer-ai/
 ├── version-1-streamlit/
 │   └── ...                  # Streamlit implementation
 ├── version-2-nextjs-fastapi/
-│   ├── app/                 # Next.js routes & API handlers
-│   ├── components/          # UI components (Dashboard, ScoreCard, JD Cards)
-│   ├── public/              # Static assets
+│   ├── frontend/            # Next.js frontend & API proxy routes
+│   │   ├── app/             # Next.js routes & API handlers
+│   │   ├── components/      # UI components (Dashboard, ScoreCard, JD Cards)
+│   │   ├── public/          # Static assets
+│   │   └── package.json     # Frontend dependencies
 │   ├── backend/             # FastAPI backend
 │   │   ├── utils/           # Extractors & isolated JD analyzer
-│   │   └── main.py          # FastAPI application & endpoints
-│   ├── package.json         # Frontend dependencies
-│   ├── requirements.txt     # Backend dependencies
+│   │   ├── main.py          # FastAPI application & endpoints
+│   │   └── requirements.txt # Backend dependencies
+│   ├── vercel.json          # Vercel Services configuration
 │   └── README.md
 ├── README.md
 └── .gitignore

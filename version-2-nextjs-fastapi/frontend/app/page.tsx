@@ -11,9 +11,15 @@ import { JDInputCard } from "@/components/dashboard/jd-input-card"
 import { JDMatchCard } from "@/components/dashboard/jd-match-card"
 import type { JDAnalysisResult } from "@/lib/types"
 
-const API_BASE_URL = "http://127.0.0.1:8000"
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "/api").replace(/\/+$/, "")
 
 async function readResponse(res: Response) {
+  if (res.status === 413) {
+    throw new Error(
+      "Uploaded file is too large for serverless upload (maximum ~4.5 MB). Try a smaller PDF or DOCX."
+    )
+  }
+
   const text = await res.text()
 
   let data: any
@@ -22,7 +28,7 @@ async function readResponse(res: Response) {
     data = text ? JSON.parse(text) : {}
   } catch {
     throw new Error(
-      `Backend returned an invalid response (HTTP ${res.status}). Check the FastAPI terminal.`
+      `Backend returned an invalid response (HTTP ${res.status}).`
     )
   }
 
@@ -30,7 +36,9 @@ async function readResponse(res: Response) {
     const detail =
       typeof data.detail === "string"
         ? data.detail
-        : `Request failed with HTTP ${res.status}`
+        : typeof data.error === "string"
+          ? data.error
+          : `Request failed with HTTP ${res.status}`
 
     throw new Error(detail)
   }
@@ -72,7 +80,7 @@ export default function Dashboard() {
         })
       } catch (err) {
         throw new Error(
-          "Cannot connect to FastAPI. Start the backend and check that http://127.0.0.1:8000/docs opens."
+          "Cannot connect to the resume analysis backend. Please try again shortly."
         )
       }
 
@@ -129,10 +137,16 @@ export default function Dashboard() {
     } catch (err) {
       console.error("AI suggestions error:", err)
 
-      setSuggestions([
+      const message =
         err instanceof Error
           ? err.message
-          : "Could not generate AI suggestions. Try refreshing suggestions.",
+          : "Could not generate AI suggestions. Try refreshing suggestions."
+
+      setSuggestions([
+        {
+          title: "Suggestions unavailable",
+          description: message,
+        },
       ])
     } finally {
       setSuggestLoading(false)

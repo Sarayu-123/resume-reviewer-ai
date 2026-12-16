@@ -3,8 +3,21 @@ __v0_runtime_loader.js
 __v0_devtools.tsx
 __v0_jsx-dev-runtime.ts
 
-# Common ignores
+# Dependencies & build artifacts
 node_modules/
+frontend/node_modules/
+frontend/.next/
 .next/
+venv/
+.venv/
+**/__pycache__/
+*.pyc
+.vercel/
+
+# Local untracked workspace
+portfolio/
+
+# Environment & OS files
 .env*.local
 .DS_Store
+*.tsbuildinfo
